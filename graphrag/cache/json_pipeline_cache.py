@@ -3,6 +3,7 @@
 
 """A module containing 'JsonPipelineCache' model."""
 
+import asyncio
 import json
 from typing import Any
 
@@ -15,37 +16,47 @@ class JsonPipelineCache(PipelineCache):
 
     _storage: PipelineStorage
     _encoding: str
+    _key_locks: dict[str, asyncio.Lock]
 
     def __init__(self, storage: PipelineStorage, encoding="utf-8"):
         """Init method definition."""
         self._storage = storage
         self._encoding = encoding
+        self._key_locks = {}
+
+    def _get_key_lock(self, key: str) -> asyncio.Lock:
+        """Get or create a lock for the given key."""
+        if key not in self._key_locks:
+            self._key_locks[key] = asyncio.Lock()
+        return self._key_locks[key]
 
     async def get(self, key: str) -> str | None:
         """Get method definition."""
-        if await self.has(key):
-            try:
-                data = await self._storage.get(key, encoding=self._encoding)
-                data = json.loads(data)
-            except UnicodeDecodeError:
-                await self._storage.delete(key)
-                return None
-            except json.decoder.JSONDecodeError:
-                await self._storage.delete(key)
-                return None
-            else:
-                return data.get("result")
+        async with self._get_key_lock(key):
+            if await self.has(key):
+                try:
+                    data = await self._storage.get(key, encoding=self._encoding)
+                    data = json.loads(data)
+                except UnicodeDecodeError:
+                    await self._storage.delete(key)
+                    return None
+                except json.decoder.JSONDecodeError:
+                    await self._storage.delete(key)
+                    return None
+                else:
+                    return data.get("result")
 
-        return None
+            return None
 
     async def set(self, key: str, value: Any, debug_data: dict | None = None) -> None:
         """Set method definition."""
         if value is None:
             return
-        data = {"result": value, **(debug_data or {})}
-        await self._storage.set(
-            key, json.dumps(data, ensure_ascii=False), encoding=self._encoding
-        )
+        async with self._get_key_lock(key):
+            data = {"result": value, **(debug_data or {})}
+            await self._storage.set(
+                key, json.dumps(data, ensure_ascii=False), encoding=self._encoding
+            )
 
     async def has(self, key: str) -> bool:
         """Has method definition."""
@@ -53,8 +64,9 @@ class JsonPipelineCache(PipelineCache):
 
     async def delete(self, key: str) -> None:
         """Delete method definition."""
-        if await self.has(key):
-            await self._storage.delete(key)
+        async with self._get_key_lock(key):
+            if await self.has(key):
+                await self._storage.delete(key)
 
     async def clear(self) -> None:
         """Clear method definition."""
